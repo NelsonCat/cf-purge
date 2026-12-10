@@ -406,7 +406,7 @@
           <button class="primary">Apply</button>
           <button type="button" id="hclear">Clear</button>
           <span class="spacer"></span>
-          <button type="button" id="hexport" title="Download the filtered entries as a CSV file for Excel">Export CSV</button>
+          ${admin ? '<button type="button" id="hexport" title="Download the filtered entries as a CSV file for Excel">Export CSV</button>' : ""}
         </form>
         <div id="hsum" class="muted small" style="margin-bottom:6px"></div>
         <div class="tablewrap"><table>
@@ -468,7 +468,7 @@
         ? `Showing ${shown.toLocaleString()} of ${j.total.toLocaleString()} ${filtered ? "matching " : ""}entr${j.total === 1 ? "y" : "ies"}, newest first.`
         : filtered ? "No entries match these filters." : "No purges yet.";
       $("#hmore").classList.toggle("hidden", !j.has_more);
-      $("#hexport").disabled = !j.total;
+      if (admin) $("#hexport").disabled = !j.total;
     }
 
     form.onsubmit = (e) => {
@@ -479,7 +479,7 @@
     };
     $("#hclear").onclick = () => { for (const k of Object.keys(f)) { f[k] = ""; if (form[k]) form[k].value = ""; } load(true); };
     $("#hmore").onclick = () => load(false);
-    $("#hexport").onclick = () => { location.href = "api.php?" + new URLSearchParams({ a: "history_export", ...params() }); };
+    if (admin) $("#hexport").onclick = () => { location.href = "api.php?" + new URLSearchParams({ a: "history_export", ...params() }); };
 
     load(true);
     if (admin) loadRetention(retMsg);

@@ -67,7 +67,7 @@ try {
         'GET zones' => 'action_zones',
         'POST purge' => 'action_purge',
         'GET history' => 'action_history',
-        'GET history_export' => 'action_history_export',
+        'GET history_export' => 'admin_history_export', // admins only
         'GET settings' => 'admin_settings',
         'POST settings_set' => 'admin_settings_set',
         'GET tokens' => 'action_tokens',
@@ -329,8 +329,8 @@ function action_history(array $me): void
     out(['entries' => $rows, 'has_more' => $hasMore, 'total' => $total]);
 }
 
-/** Download the filtered history as CSV (opens in Excel). */
-function action_history_export(array $me): void
+/** Download the filtered history as CSV (opens in Excel). Admins only (admin_ prefix). */
+function admin_history_export(array $me): void
 {
     [$where, $args] = history_where($me);
     $st = q("SELECT created_at, username, token_label, zone_name, mode, item_count, items, success, error
