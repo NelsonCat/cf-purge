@@ -48,9 +48,9 @@
 
   // ---------- header ----------
   const VIEWS = [
-    ["purge", "Purge"], ["history", "My history"], ["tokens", "Tokens"], ["account", "Account"],
+    ["purge", "Purge"], ["history", "History"], ["tokens", "Tokens"], ["account", "Account"],
   ];
-  const ADMIN_VIEWS = [["users", "Users"], ["activity", "All activity"]];
+  const ADMIN_VIEWS = [["users", "Users"]];
 
   function renderHeader() {
     const me = S.me;
@@ -80,7 +80,8 @@
   }
 
   function currentView() {
-    const v = location.hash.slice(1) || "purge";
+    let v = location.hash.slice(1) || "purge";
+    if (v === "activity") v = "history"; // old link: "All activity" is now part of History
     const all = [...VIEWS, ...ADMIN_VIEWS].map((x) => x[0]);
     if (!all.includes(v)) return "purge";
     if (ADMIN_VIEWS.some((x) => x[0] === v) && !S.me?.is_admin) return "purge";
@@ -95,7 +96,7 @@
     renderAlerts();
     if (!S.me) return viewLogin();
     if (S.me.must_change_pw) return viewForcePassword();
-    ({ purge: viewPurge, history: viewHistory, tokens: viewTokens, account: viewAccount, users: viewUsers, activity: viewActivity })[currentView()]();
+    ({ purge: viewPurge, history: viewHistory, tokens: viewTokens, account: viewAccount, users: viewUsers })[currentView()]();
   }
 
   // =====================================================================
@@ -368,28 +369,153 @@
   // History
   // =====================================================================
   const MODE_LABEL = { files: "URLs", hosts: "Hostnames", prefixes: "Prefixes", tags: "Tags", purge_everything: "Everything" };
-  function historyTable(entries, withUser) {
-    if (!entries.length) return '<p class="muted">No purges yet.</p>';
-    return `<div class="tablewrap"><table>
-      <tr><th></th><th>When</th>${withUser ? "<th>User</th>" : ""}<th>Zone</th><th>Type</th><th>Items</th></tr>
-      ${entries.map((e) => `<tr>
+  function historyRows(entries, withUser) {
+    return entries.map((e) => `<tr>
         <td class="${e.success ? "ok" : "err"}">${e.success ? "✓" : "✕"}</td>
         <td style="white-space:nowrap">${h(fmt(e.created_at))}</td>
         ${withUser ? `<td>${h(e.username)}</td>` : ""}
         <td>${h(e.zone_name)}<div class="muted small">${h(e.token_label || "")}</div></td>
         <td>${MODE_LABEL[e.mode] || h(e.mode)}${e.mode !== "purge_everything" ? ` (${e.item_count})` : ""}</td>
         <td class="items">${h(e.items.slice(0, 5).join("  "))}${e.items.length > 5 ? ` … +${e.item_count - 5} more` : ""}${e.error ? `<div class="err">${h(e.error)}</div>` : ""}</td>
-      </tr>`).join("")}</table></div>`;
+      </tr>`).join("");
   }
-  async function viewHistory() {
-    root.innerHTML = '<div class="wrap"><div class="card"><h2>My purge history</h2><div id="t" class="muted">Loading…</div></div></div>';
-    const j = await api("history");
-    $("#t").outerHTML = j.ok ? historyTable(j.entries, false) : banner("err", j.error);
+
+  // Local calendar date (YYYY-MM-DD) → UTC "YYYY-MM-DD HH:MM:SS" at local midnight, optionally a day later.
+  function localDayToUtc(d, plusDays = 0) {
+    const t = new Date(d + "T00:00:00");
+    t.setDate(t.getDate() + plusDays);
+    return t.toISOString().slice(0, 19).replace("T", " ");
   }
-  async function viewActivity() {
-    root.innerHTML = '<div class="wrap"><div class="card"><h2>All activity (latest 500)</h2><div id="t" class="muted">Loading…</div></div></div>';
-    const j = await api("history", undefined, { scope: "all" });
-    $("#t").outerHTML = j.ok ? historyTable(j.entries, true) : banner("err", j.error);
+
+  const RETENTION_LABEL = (d) => (d === 0 ? "Keep forever" : d % 365 === 0 ? `${d / 365} year${d > 365 ? "s" : ""}` : `${d} days`);
+
+  async function viewHistory(retMsg) {
+    const admin = S.me.is_admin;
+    const f = (S.hf ||= { user_id: "", zone: "", mode: "", status: "", from: "", to: "" });
+    root.innerHTML = `<div class="wrap">
+      <div class="card">
+        <h2>${admin ? "Purge history: all users" : "My purge history"}</h2>
+        <form id="hf" class="row" style="margin-bottom:12px">
+          ${admin ? '<select name="user_id" style="width:auto"><option value="">All users</option></select>' : ""}
+          <input name="zone" type="text" placeholder="Zone contains…" style="width:170px">
+          <select name="mode" style="width:auto"><option value="">All types</option>
+            ${Object.entries(MODE_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+          <select name="status" style="width:auto"><option value="">Any result</option><option value="ok">Succeeded</option><option value="fail">Failed</option></select>
+          <label class="row small muted" style="gap:4px">From <input name="from" type="date" style="width:auto"></label>
+          <label class="row small muted" style="gap:4px">To <input name="to" type="date" style="width:auto"></label>
+          <button class="primary">Apply</button>
+          <button type="button" id="hclear">Clear</button>
+          <span class="spacer"></span>
+          <button type="button" id="hexport" title="Download the filtered entries as a CSV file for Excel">Export CSV</button>
+        </form>
+        <div id="hsum" class="muted small" style="margin-bottom:6px"></div>
+        <div class="tablewrap"><table>
+          <thead><tr><th></th><th>When</th>${admin ? "<th>User</th>" : ""}<th>Zone</th><th>Type</th><th>Items</th></tr></thead>
+          <tbody id="hrows"></tbody>
+        </table></div>
+        <div class="actions"><button id="hmore" class="hidden">Load more</button><span id="hload" class="muted small"></span></div>
+      </div>
+      ${admin ? `<div class="card" id="ret">
+        <h2>History retention</h2>
+        <div id="rmsg"></div>
+        <div class="row">
+          <label for="rdays">Keep purge history for</label>
+          <select id="rdays" style="width:auto">${[0, 30, 90, 180, 365, 730, 1825].map((d) => `<option value="${d}">${RETENTION_LABEL(d)}</option>`).join("")}</select>
+          <button id="rsave">Save</button>
+          <span id="rprev" class="muted small"></span>
+        </div>
+        <p class="muted small" id="rinfo"></p>
+      </div>` : ""}
+    </div>`;
+
+    const form = $("#hf");
+    for (const k of Object.keys(f)) if (form[k]) form[k].value = f[k];
+
+    if (admin) {
+      api("users").then((j) => {
+        if (!j.ok) return;
+        const sel = form.user_id;
+        sel.innerHTML += j.users.map((u) => `<option value="${u.id}">${h(u.username)}${u.id === S.me.id ? " (you)" : ""}</option>`).join("");
+        sel.value = f.user_id;
+      });
+    }
+
+    const params = () => {
+      const p = {};
+      if (f.user_id) p.user_id = f.user_id;
+      if (f.zone) p.zone = f.zone;
+      if (f.mode) p.mode = f.mode;
+      if (f.status) p.status = f.status;
+      if (f.from) p.from = localDayToUtc(f.from);
+      if (f.to) p.to = localDayToUtc(f.to, 1); // include the whole "to" day
+      return p;
+    };
+
+    let lastId = 0, shown = 0;
+    async function load(reset) {
+      if (reset) { lastId = 0; shown = 0; $("#hrows").innerHTML = ""; $("#hsum").textContent = "Loading…"; }
+      $("#hmore").disabled = true; $("#hload").textContent = reset ? "" : "Loading…";
+      const p = params();
+      if (lastId) p.before_id = lastId;
+      const j = await api("history", undefined, p);
+      $("#hmore").disabled = false; $("#hload").textContent = "";
+      if (!j.ok) { $("#hsum").innerHTML = banner("err", j.error); return; }
+      $("#hrows").insertAdjacentHTML("beforeend", historyRows(j.entries, admin));
+      shown += j.entries.length;
+      if (j.entries.length) lastId = j.entries[j.entries.length - 1].id;
+      const filtered = Object.values(f).some(Boolean);
+      $("#hsum").textContent = j.total
+        ? `Showing ${shown.toLocaleString()} of ${j.total.toLocaleString()} ${filtered ? "matching " : ""}entr${j.total === 1 ? "y" : "ies"}, newest first.`
+        : filtered ? "No entries match these filters." : "No purges yet.";
+      $("#hmore").classList.toggle("hidden", !j.has_more);
+      $("#hexport").disabled = !j.total;
+    }
+
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      for (const k of Object.keys(f)) if (form[k]) f[k] = form[k].value.trim();
+      if (f.from && f.to && f.from > f.to) { $("#hsum").innerHTML = banner("err", "The From date is after the To date."); return; }
+      load(true);
+    };
+    $("#hclear").onclick = () => { for (const k of Object.keys(f)) { f[k] = ""; if (form[k]) form[k].value = ""; } load(true); };
+    $("#hmore").onclick = () => load(false);
+    $("#hexport").onclick = () => { location.href = "api.php?" + new URLSearchParams({ a: "history_export", ...params() }); };
+
+    load(true);
+    if (admin) loadRetention(retMsg);
+  }
+
+  async function loadRetention(msg) {
+    const j = await api("settings");
+    if (!j.ok || !$("#ret")) return;
+    const sel = $("#rdays");
+    sel.value = String(j.retention_days);
+    $("#rinfo").textContent = `${j.total_entries.toLocaleString()} entries stored` +
+      (j.oldest_entry ? `, the oldest from ${fmtDate(j.oldest_entry)}.` : ".") +
+      " Older entries are deleted automatically once a day; the default is to keep everything.";
+    if (msg) $("#rmsg").innerHTML = banner(msg[0], msg[1]);
+    $("#rprev").textContent = "";
+
+    let wouldDelete = 0;
+    sel.onchange = async () => {
+      const d = +sel.value;
+      $("#rprev").textContent = "";
+      wouldDelete = 0;
+      if (!d) return;
+      const p = await api("settings", undefined, { preview_days: d });
+      if (p.ok) {
+        wouldDelete = p.would_delete;
+        $("#rprev").textContent = wouldDelete ? `This will delete ${wouldDelete.toLocaleString()} older entr${wouldDelete === 1 ? "y" : "ies"} now.` : "No entries are old enough to be deleted yet.";
+      }
+    };
+    $("#rsave").onclick = async () => {
+      const d = +sel.value;
+      if (wouldDelete && !confirm(`Permanently delete ${wouldDelete.toLocaleString()} history entr${wouldDelete === 1 ? "y" : "ies"} older than ${RETENTION_LABEL(d).toLowerCase()}?\n\nThis cannot be undone. Use Export CSV first if you want a copy.`)) return;
+      const r = await api("settings_set", { retention_days: d });
+      if (!r.ok) return loadRetention(["err", r.error]);
+      const m = ["ok", d ? `Saved. History is kept for ${RETENTION_LABEL(d).toLowerCase()}${r.deleted ? `; ${r.deleted.toLocaleString()} older entries were deleted` : ""}.` : "Saved. History is kept forever."];
+      r.deleted ? viewHistory(m) : loadRetention(m);
+    };
   }
 
   // =====================================================================

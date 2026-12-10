@@ -16,7 +16,11 @@ A small web app for purging Cloudflare cache without logging into the Cloudflare
   - **Personal tokens**: any user can add their own token, and only that user can use it.
 - Tokens are encrypted in the database with AES-256-GCM. The key is in `app/config.php`, and the app never shows a token again after it is saved.
 - **Token expiry**: the Tokens page shows each token's status and expiry date, read from Cloudflare. A banner warns admins (and owners of personal tokens) 14 days before a token expires, and again once it has expired or Cloudflare stops accepting it. **Replace** swaps in a new token value and keeps the label, zones and users' access. When a purge fails because of a dead token, the error says so and tells the user who can fix it.
-- **History**: every purge is logged. Each user sees their own history, and admins see all activity.
+- **History**: every purge is logged. On the **History** page, users see only their own purges and admins see everyone's.
+  - Shows 100 entries at a time, with **Load more** to go back as far as the data goes.
+  - Filters: user (admins only), zone, purge type, succeeded or failed, and a date range. Filters search the whole history, not just the loaded page.
+  - **Export CSV** downloads the filtered entries for Excel or audits (up to 100,000 rows). Cells that look like spreadsheet formulas are escaped.
+  - **Retention** (admins): choose how long to keep history, from 30 days to 5 years, or keep it forever (the default). The app shows how many entries a new setting would delete and asks before deleting them. Older entries are then removed automatically once a day.
 - **Security**: passwords are hashed with bcrypt, failed sign-ins are rate-limited (5 per user or 20 per IP in 15 minutes), cross-site requests are blocked with a CSRF header, session cookies are `HttpOnly` + `SameSite=Strict`, and `app/` is blocked from the web by `.htaccess`.
 
 ## Requirements

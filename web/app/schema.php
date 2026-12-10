@@ -81,7 +81,7 @@ function schema_sql(string $driver): array
     ];
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 /**
  * Bring an existing database up to SCHEMA_VERSION. Safe to call on every request:
@@ -116,8 +116,37 @@ function migrate(PDO $pdo): void
         }
     }
 
+    if ($v < 3) {
+        // Indexes for paging and filtering a large purge history.
+        foreach ([
+            'CREATE INDEX cfp_log_created ON cfp_log (created_at)',
+            'CREATE INDEX cfp_log_user ON cfp_log (user_id, id)',
+        ] as $sql) {
+            try {
+                $pdo->exec($sql);
+            } catch (Throwable $e) {
+                // Index already exists: ignore.
+            }
+        }
+    }
+
     $set = $driver === 'sqlite'
         ? "INSERT OR REPLACE INTO cfp_meta (k, v) VALUES ('schema', ?)"
         : "REPLACE INTO cfp_meta (k, v) VALUES ('schema', ?)";
     $pdo->prepare($set)->execute([(string)SCHEMA_VERSION]);
+}
+
+/** Small key/value settings stored in cfp_meta. */
+function meta_get(string $k, ?string $default = null): ?string
+{
+    $v = q('SELECT v FROM cfp_meta WHERE k = ?', [$k])->fetchColumn();
+    return $v === false ? $default : (string)$v;
+}
+
+function meta_set(string $k, string $v): void
+{
+    $sql = db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite'
+        ? 'INSERT OR REPLACE INTO cfp_meta (k, v) VALUES (?, ?)'
+        : 'REPLACE INTO cfp_meta (k, v) VALUES (?, ?)';
+    q($sql, [$k, $v]);
 }

@@ -7,6 +7,7 @@ require __DIR__ . '/app/cloudflare.php';
 require __DIR__ . '/app/schema.php';
 
 const EXPIRY_WARN_DAYS = 14; // warn this many days before a token expires
+const RETENTION_CHOICES = [0, 30, 90, 180, 365, 730, 1825]; // history retention in days; 0 = keep forever
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -66,6 +67,9 @@ try {
         'GET zones' => 'action_zones',
         'POST purge' => 'action_purge',
         'GET history' => 'action_history',
+        'GET history_export' => 'action_history_export',
+        'GET settings' => 'admin_settings',
+        'POST settings_set' => 'admin_settings_set',
         'GET tokens' => 'action_tokens',
         'GET alerts' => 'action_alerts',
         'POST token_add' => 'action_token_add',
@@ -250,24 +254,145 @@ function action_purge(array $me, array $in): void
         json_encode(array_slice($items, 0, 30), JSON_UNESCAPED_SLASHES), count($items), $ok ? 1 : 0, $err, now(),
     ]);
 
+    prune_history(); // no-op unless a retention period is set; runs at most once a day
+
     if (!$ok) fail(str_starts_with($err, 'The Cloudflare token') ? $err : 'Cloudflare: ' . $err, 502);
     out([]);
 }
 
+// =====================================================================
+// History: paging, filters, CSV export, retention
+// =====================================================================
+
+/**
+ * WHERE clause for the history filters in the query string.
+ * Non-admins are always limited to their own entries, whatever they ask for.
+ * @return array{0:string, 1:array}
+ */
+function history_where(array $me): array
+{
+    $where = [];
+    $args = [];
+    if ($me['is_admin']) {
+        $uid = (int)($_GET['user_id'] ?? 0);
+        if ($uid > 0) { $where[] = 'user_id = ?'; $args[] = $uid; }
+    } else {
+        $where[] = 'user_id = ?';
+        $args[] = $me['id'];
+    }
+    $zone = strtolower(trim((string)($_GET['zone'] ?? '')));
+    if ($zone !== '') {
+        $where[] = "zone_name LIKE ? ESCAPE '!'";
+        $args[] = '%' . strtr($zone, ['!' => '!!', '%' => '!%', '_' => '!_']) . '%';
+    }
+    $status = (string)($_GET['status'] ?? '');
+    if ($status === 'ok') $where[] = 'success = 1';
+    elseif ($status === 'fail') $where[] = 'success = 0';
+    $mode = (string)($_GET['mode'] ?? '');
+    if (in_array($mode, ['purge_everything', 'files', 'hosts', 'prefixes', 'tags'], true)) { $where[] = 'mode = ?'; $args[] = $mode; }
+    // from / to are UTC 'Y-m-d H:i:s' (the browser converts the user's local dates).
+    foreach (['from' => '>=', 'to' => '<'] as $k => $op) {
+        $v = (string)($_GET[$k] ?? '');
+        if ($v === '') continue;
+        if (!preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $v)) fail("Invalid '$k' date.");
+        $where[] = "created_at $op ?";
+        $args[] = $v;
+    }
+    return [$where ? 'WHERE ' . implode(' AND ', $where) : '', $args];
+}
+
 function action_history(array $me): void
 {
-    $all = ($_GET['scope'] ?? '') === 'all' && $me['is_admin'];
-    $sql = 'SELECT id, username, token_label, zone_name, mode, items, item_count, success, error, created_at FROM cfp_log';
-    $rows = $all
-        ? q("$sql ORDER BY id DESC LIMIT 500")->fetchAll()
-        : q("$sql WHERE user_id = ? ORDER BY id DESC LIMIT 200", [$me['id']])->fetchAll();
+    [$where, $args] = history_where($me);
+    $total = (int)q("SELECT COUNT(*) FROM cfp_log $where", $args)->fetchColumn();
+
+    // Keyset paging: newest first, then "everything older than the last id you have".
+    $before = (int)($_GET['before_id'] ?? 0);
+    $pageWhere = $where;
+    $pageArgs = $args;
+    if ($before > 0) {
+        $pageWhere .= ($where ? ' AND' : 'WHERE') . ' id < ?';
+        $pageArgs[] = $before;
+    }
+    $limit = 100;
+    $rows = q("SELECT id, username, token_label, zone_name, mode, items, item_count, success, error, created_at
+               FROM cfp_log $pageWhere ORDER BY id DESC LIMIT " . ($limit + 1), $pageArgs)->fetchAll();
+    $hasMore = count($rows) > $limit;
+    $rows = array_slice($rows, 0, $limit);
     foreach ($rows as &$r) {
+        $r['id'] = (int)$r['id'];
         $r['items'] = json_decode($r['items'], true) ?: [];
         $r['success'] = (int)$r['success'] === 1;
         $r['item_count'] = (int)$r['item_count'];
         $r['created_at'] .= 'Z';
     }
-    out(['entries' => $rows]);
+    out(['entries' => $rows, 'has_more' => $hasMore, 'total' => $total]);
+}
+
+/** Download the filtered history as CSV (opens in Excel). */
+function action_history_export(array $me): void
+{
+    [$where, $args] = history_where($me);
+    $st = q("SELECT created_at, username, token_label, zone_name, mode, item_count, items, success, error
+             FROM cfp_log $where ORDER BY id DESC LIMIT 100000", $args);
+
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="purge-history-' . gmdate('Y-m-d') . '.csv"');
+    $out = fopen('php://output', 'w');
+    fwrite($out, "\xEF\xBB\xBF"); // BOM so Excel reads UTF-8
+    // Stop spreadsheet apps from running cell contents as formulas.
+    $safe = fn($v) => is_string($v) && $v !== '' && strpbrk($v[0], "=+-@\t\r") !== false ? "'" . $v : $v;
+    fputcsv($out, ['Time (UTC)', 'User', 'Token', 'Zone', 'Type', 'Items', 'Purged', 'Result', 'Error'], ',', '"', '\\');
+    while ($r = $st->fetch()) {
+        $items = json_decode($r['items'], true) ?: [];
+        fputcsv($out, array_map($safe, [
+            $r['created_at'], $r['username'], $r['token_label'], $r['zone_name'], $r['mode'],
+            (string)$r['item_count'], implode("\n", $items), (int)$r['success'] === 1 ? 'OK' : 'Failed', (string)$r['error'],
+        ]), ',', '"', '\\');
+    }
+    fclose($out);
+    exit;
+}
+
+function retention_cutoff(int $days): string
+{
+    return gmdate('Y-m-d H:i:s', time() - $days * 86400);
+}
+
+/** Delete entries older than the retention period. Runs at most once a day unless forced. */
+function prune_history(bool $force = false): int
+{
+    $days = (int)meta_get('retention_days', '0');
+    if ($days <= 0) return 0;
+    if (!$force && time() - (int)meta_get('last_prune', '0') < 86400) return 0;
+    $n = q('DELETE FROM cfp_log WHERE created_at < ?', [retention_cutoff($days)])->rowCount();
+    meta_set('last_prune', (string)time());
+    return $n;
+}
+
+function admin_settings(array $me): void
+{
+    $out = [
+        'retention_days' => (int)meta_get('retention_days', '0'),
+        'retention_choices' => RETENTION_CHOICES,
+        'total_entries' => (int)q('SELECT COUNT(*) FROM cfp_log')->fetchColumn(),
+        'oldest_entry' => ($o = q('SELECT MIN(created_at) FROM cfp_log')->fetchColumn()) ? $o . 'Z' : null,
+    ];
+    // Preview: how many entries a given retention period would delete right now.
+    $preview = (int)($_GET['preview_days'] ?? 0);
+    if ($preview > 0) {
+        $out['would_delete'] = (int)q('SELECT COUNT(*) FROM cfp_log WHERE created_at < ?', [retention_cutoff($preview)])->fetchColumn();
+    }
+    out($out);
+}
+
+function admin_settings_set(array $me, array $in): void
+{
+    $days = (int)($in['retention_days'] ?? -1);
+    if (!in_array($days, RETENTION_CHOICES, true)) fail('Choose one of the listed retention periods.');
+    meta_set('retention_days', (string)$days);
+    $deleted = prune_history(true);
+    out(['retention_days' => $days, 'deleted' => $deleted]);
 }
 
 // =====================================================================
