@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloudflare Cache Purge</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #667085; --line: #e4e7ec;
+    --accent: #f38020; --accent-d: #d96c10; --ok: #12805c; --err: #c0362c; --warn: #b54708;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14161b; --card: #1d2027; --text: #e8eaef; --muted: #98a2b3; --line: #2e323b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+  header .spacer { flex: 1; }
+  main { display: grid; grid-template-columns: 320px 1fr; gap: 20px; padding: 20px 24px; max-width: 1200px; margin: 0 auto; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 12px; font-weight: 600; }
+  input[type=text], input[type=password], textarea {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--text); font: inherit;
+  }
+  textarea { min-height: 160px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; resize: vertical; }
+  input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  button {
+    font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text);
+    padding: 7px 14px; border-radius: 7px; cursor: pointer;
+  }
+  button:hover { border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: var(--accent-d); }
+  button.danger { background: var(--err); border-color: var(--err); color: #fff; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.link { border: none; background: none; color: var(--muted); padding: 2px 4px; text-decoration: underline; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .zones { max-height: 460px; overflow: auto; margin-top: 10px; border-top: 1px solid var(--line); }
+  .zone { display: flex; align-items: center; gap: 8px; padding: 7px 2px; border-bottom: 1px solid var(--line); }
+  .zone label { flex: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .zone .plan { font-size: 11px; color: var(--muted); }
+  .star { border: none; background: none; padding: 0 2px; font-size: 16px; color: var(--muted); cursor: pointer; }
+  .star.on { color: var(--accent); }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: -4px -16px 16px; padding: 0 12px; flex-wrap: wrap; }
+  .tab { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 9px 12px; color: var(--muted); }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  .help { margin: 0 0 10px; color: var(--muted); }
+  .actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+  .preview { margin-top: 10px; font-size: 12px; }
+  .preview .grp { margin: 4px 0; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; background: var(--bg); border: 1px solid var(--line); font-size: 12px; margin: 2px 4px 2px 0; }
+  .pill.bad { color: var(--err); border-color: var(--err); }
+  .log { margin-top: 20px; }
+  .entry { display: grid; grid-template-columns: 18px 1fr auto; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .entry .ok { color: var(--ok); } .entry .err { color: var(--err); }
+  .entry .detail { color: var(--muted); font-size: 12px; word-break: break-all; }
+  .banner { padding: 10px 12px; border-radius: 7px; margin-bottom: 12px; font-size: 13px; }
+  .banner.err { background: color-mix(in srgb, var(--err) 12%, transparent); color: var(--err); }
+  .banner.ok { background: color-mix(in srgb, var(--ok) 12%, transparent); color: var(--ok); }
+  .hidden { display: none !important; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; background: var(--bg); padding: 1px 4px; border-radius: 4px; }
+  ol.setup { padding-left: 18px; margin: 8px 0 14px; } ol.setup li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot"></span>
+  <h1>Cloudflare Cache Purge</h1>
+  <span class="spacer"></span>
+  <span id="tokenInfo" class="muted small"></span>
+  <button id="changeToken" class="link small hidden">Change token</button>
+</header>
+
+<!-- Setup -->
+<section id="setup" class="hidden" style="max-width:640px;margin:32px auto;padding:0 24px">
+  <div class="card">
+    <h2>Connect to Cloudflare</h2>
+    <p>Paste a Cloudflare API token. It is saved to <code>config.json</code> next to this tool and only sent to <code>api.cloudflare.com</code>.</p>
+    <ol class="setup">
+      <li>Open <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">dash.cloudflare.com → My Profile → API Tokens</a> → <b>Create Token</b> → <b>Create Custom Token</b>.</li>
+      <li>Permissions: <b>Zone · Cache Purge · Purge</b> and <b>Zone · Zone · Read</b>.</li>
+      <li>Zone Resources: <b>All zones</b> (or just the ones you want).</li>
+    </ol>
+    <div id="setupMsg"></div>
+    <div class="row">
+      <input id="tokenInput" type="password" placeholder="Cloudflare API token" autocomplete="off">
+      <button id="saveToken" class="primary">Save &amp; verify</button>
+    </div>
+    <p id="cancelWrap" class="hidden small"><button id="cancelToken" class="link">Cancel</button></p>
+  </div>
+</section>
+
+<!-- App -->
+<main id="app" class="hidden">
+  <aside class="card">
+    <h2>Zones</h2>
+    <input id="zoneFilter" type="text" placeholder="Filter zones…">
+    <div class="row small muted" style="margin-top:8px">
+      <span id="zoneCount"></span><span class="spacer" style="flex:1"></span>
+      <button id="selNone" class="link">Clear</button>
+      <button id="reloadZones" class="link">Reload</button>
+    </div>
+    <div id="zones" class="zones"></div>
+    <p class="small muted" style="margin-bottom:0">☆ pins a zone to the top. Ticked zones are used for <b>Everything</b> and <b>Tags</b>; URLs, hostnames and prefixes find their zone automatically.</p>
+  </aside>
+
+  <section>
+    <div class="card">
+      <div class="tabs" id="tabs">
+        <button class="tab active" data-mode="files">URLs</button>
+        <button class="tab" data-mode="purge_everything">Everything</button>
+        <button class="tab" data-mode="hosts">Hostnames</button>
+        <button class="tab" data-mode="prefixes">Prefixes</button>
+        <button class="tab" data-mode="tags">Cache tags</button>
+      </div>
+      <div id="msg"></div>
+
+      <div id="panel-input">
+        <p class="help" id="help"></p>
+        <textarea id="items" spellcheck="false"></textarea>
+        <div class="preview" id="preview"></div>
+      </div>
+      <div id="panel-everything" class="hidden">
+        <p class="help">Removes <b>all</b> cached content for the ticked zones. Your origin will see extra traffic while the cache refills.</p>
+        <div id="everythingTargets"></div>
+      </div>
+
+      <div class="actions">
+        <button id="purgeBtn" class="primary">Purge</button>
+        <span id="busy" class="muted small hidden">Purging…</span>
+      </div>
+    </div>
+
+    <div class="card log">
+      <div class="row"><h2 style="margin:0;flex:1">History</h2><button id="clearLog" class="link small">Clear</button></div>
+      <div id="log"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const LS = {
+  get: (k, d) => { try { return JSON.parse(localStorage.getItem("cfp." + k)) ?? d; } catch { return d; } },
+  set: (k, v) => localStorage.setItem("cfp." + k, JSON.stringify(v)),
+};
+const BATCH = 30; // Cloudflare per-request limit for files/hosts/prefixes/tags on most plans
+
+let zones = [];
+let selected = new Set(LS.get("selected", []));
+let pinned = new Set(LS.get("pinned", []));
+let mode = LS.get("mode", "files");
+
+const HELP = {
+  files: "One full URL per line, e.g. https://www.example.com/css/app.css — query strings matter. Each URL is sent to the zone it belongs to.",
+  hosts: "One hostname per line, e.g. www.example.com or images.example.com.",
+  prefixes: "One prefix per line, without scheme, e.g. www.example.com/blog/ or example.com/assets/img",
+  tags: "One Cache-Tag per line. Sent to every ticked zone.",
+};
+const PLACEHOLDER = {
+  files: "https://www.example.com/\nhttps://www.example.com/css/app.css",
+  hosts: "www.example.com\nimages.example.com",
+  prefixes: "www.example.com/blog/\nexample.com/assets/",
+  tags: "product-123\nhomepage",
+};
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { "Content-Type": "application/json" } });
+  let j; try { j = await r.json(); } catch { j = { success: false, errors: [{ message: "HTTP " + r.status }] }; }
+  return j;
+}
+const errText = (j) => (j.errors || []).map((e) => (e.code ? `[${e.code}] ` : "") + e.message).join("; ") || "Unknown error";
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function banner(el, kind, text) { el.innerHTML = text ? `<div class="banner ${kind}">${esc(text)}</div>` : ""; }
+
+// ---------- setup / token ----------
+async function init() {
+  const s = await api("/api/status");
+  if (!s.configured) return showSetup(false);
+  $("#tokenInfo").textContent = "Token " + s.hint + (s.source === "env" ? " (from CF_API_TOKEN)" : "");
+  $("#changeToken").classList.toggle("hidden", s.source === "env");
+  showApp();
+  loadZones();
+}
+function showSetup(cancellable) {
+  $("#setup").classList.remove("hidden"); $("#app").classList.add("hidden");
+  $("#cancelWrap").classList.toggle("hidden", !cancellable);
+  $("#tokenInput").value = ""; $("#tokenInput").focus();
+}
+function showApp() { $("#setup").classList.add("hidden"); $("#app").classList.remove("hidden"); }
+
+$("#saveToken").onclick = async () => {
+  const t = $("#tokenInput").value.trim();
+  if (!t) return;
+  $("#saveToken").disabled = true;
+  await api("/api/token", { method: "POST", body: JSON.stringify({ apiToken: t }) });
+  const v = await api("/api/verify");
+  $("#saveToken").disabled = false;
+  if (!v.success || v.result?.status !== "active") return banner($("#setupMsg"), "err", "Token check failed: " + (v.success ? "token status is " + v.result?.status : errText(v)));
+  banner($("#setupMsg"), "", "");
+  init();
+};
+$("#tokenInput").onkeydown = (e) => { if (e.key === "Enter") $("#saveToken").click(); };
+$("#changeToken").onclick = () => showSetup(true);
+$("#cancelToken").onclick = () => showApp();
+
+// ---------- zones ----------
+async function loadZones() {
+  $("#zones").innerHTML = '<p class="muted small">Loading zones…</p>';
+  const j = await api("/api/zones");
+  if (!j.success) { $("#zones").innerHTML = ""; return banner($("#msg"), "err", "Could not load zones: " + errText(j)); }
+  zones = j.result;
+  const ids = new Set(zones.map((z) => z.id));
+  selected = new Set([...selected].filter((id) => ids.has(id)));
+  if (zones.length === 1) selected.add(zones[0].id);
+  renderZones(); render();
+}
+function renderZones() {
+  const f = $("#zoneFilter").value.trim().toLowerCase();
+  const list = zones
+    .filter((z) => !f || z.name.includes(f))
+    .sort((a, b) => (pinned.has(b.id) - pinned.has(a.id)) || a.name.localeCompare(b.name));
+  $("#zones").innerHTML = list.map((z) => `
+    <div class="zone">
+      <input type="checkbox" id="z_${z.id}" data-id="${z.id}" ${selected.has(z.id) ? "checked" : ""}>
+      <label for="z_${z.id}">${esc(z.name)} <span class="plan">${esc(z.plan || "")}${z.status !== "active" ? " · " + esc(z.status) : ""}</span></label>
+      <button class="star ${pinned.has(z.id) ? "on" : ""}" data-pin="${z.id}" title="Pin">${pinned.has(z.id) ? "★" : "☆"}</button>
+    </div>`).join("") || '<p class="muted small">No zones match.</p>';
+  $("#zoneCount").textContent = `${selected.size} of ${zones.length} ticked`;
+}
+$("#zones").onchange = (e) => {
+  const id = e.target.dataset.id; if (!id) return;
+  e.target.checked ? selected.add(id) : selected.delete(id);
+  LS.set("selected", [...selected]); renderZones(); render();
+};
+$("#zones").onclick = (e) => {
+  const id = e.target.dataset.pin; if (!id) return;
+  pinned.has(id) ? pinned.delete(id) : pinned.add(id);
+  LS.set("pinned", [...pinned]); renderZones();
+};
+$("#zoneFilter").oninput = renderZones;
+$("#selNone").onclick = () => { selected.clear(); LS.set("selected", []); renderZones(); render(); };
+$("#reloadZones").onclick = loadZones;
+
+// ---------- input parsing ----------
+function lines() {
+  return [...new Set($("#items").value.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean))];
+}
+function hostOf(item) {
+  if (mode === "files") { try { return new URL(item).hostname.toLowerCase(); } catch { return null; } }
+  if (mode === "hosts") return item.toLowerCase().replace(/^https?:\/\//, "").split("/")[0];
+  if (mode === "prefixes") return item.toLowerCase().replace(/^https?:\/\//, "").split("/")[0];
+  return null;
+}
+function zoneForHost(h) {
+  if (!h) return null;
+  let best = null;
+  for (const z of zones) if ((h === z.name || h.endsWith("." + z.name)) && (!best || z.name.length > best.name.length)) best = z;
+  return best;
+}
+// Returns { groups: Map(zoneId -> items[]), bad: [{item, why}] }
+function plan() {
+  const items = lines(), groups = new Map(), bad = [];
+  if (mode === "tags") {
+    if (items.length && selected.size) for (const id of selected) groups.set(id, items);
+    return { groups, bad };
+  }
+  for (let item of items) {
+    if (mode === "files" && !/^https?:\/\//i.test(item)) item = "https://" + item;
+    if (mode === "prefixes") item = item.replace(/^https?:\/\//i, "");
+    const h = hostOf(item);
+    if (!h) { bad.push({ item, why: "not a valid URL" }); continue; }
+    const z = zoneForHost(h);
+    if (!z) { bad.push({ item, why: "no matching zone" }); continue; }
+    if (!groups.has(z.id)) groups.set(z.id, []);
+    groups.get(z.id).push(mode === "hosts" ? h : item);
+  }
+  return { groups, bad };
+}
+const zoneName = (id) => zones.find((z) => z.id === id)?.name || id;
+
+// ---------- render ----------
+function render() {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.mode === mode));
+  const ev = mode === "purge_everything";
+  $("#panel-input").classList.toggle("hidden", ev);
+  $("#panel-everything").classList.toggle("hidden", !ev);
+  const btn = $("#purgeBtn");
+  if (ev) {
+    $("#everythingTargets").innerHTML = selected.size
+      ? [...selected].map((id) => `<span class="pill">${esc(zoneName(id))}</span>`).join("")
+      : '<p class="muted">Tick one or more zones on the left.</p>';
+    btn.className = "danger";
+    btn.textContent = selected.size ? `Purge everything in ${selected.size} zone${selected.size > 1 ? "s" : ""}` : "Purge everything";
+    btn.disabled = !selected.size;
+    return;
+  }
+  $("#help").textContent = HELP[mode];
+  $("#items").placeholder = PLACEHOLDER[mode];
+  const { groups, bad } = plan();
+  const n = [...groups.values()].reduce((a, g) => a + g.length, 0);
+  let html = "";
+  for (const [id, g] of groups) html += `<div class="grp"><b>${esc(zoneName(id))}</b> — ${g.length} item${g.length > 1 ? "s" : ""}</div>`;
+  if (bad.length) html += `<div class="grp">${bad.map((b) => `<span class="pill bad" title="${esc(b.why)}">${esc(b.item)} — ${esc(b.why)}</span>`).join("")}</div>`;
+  if (mode === "tags" && lines().length && !selected.size) html += '<div class="grp muted">Tick the zone(s) these tags belong to.</div>';
+  $("#preview").innerHTML = html;
+  btn.className = "primary";
+  btn.textContent = n ? `Purge ${n} ${mode === "files" ? "URL" : mode === "hosts" ? "hostname" : mode === "prefixes" ? "prefix" : "tag"}${n > 1 ? (mode === "prefixes" ? "es" : "s") : ""}` : "Purge";
+  btn.disabled = !n;
+}
+$("#tabs").onclick = (e) => {
+  const m = e.target.dataset.mode; if (!m) return;
+  mode = m; LS.set("mode", mode); banner($("#msg"), "", "");
+  $("#items").value = LS.get("draft." + mode, "");
+  render();
+};
+$("#items").oninput = () => { LS.set("draft." + mode, $("#items").value); render(); };
+
+// ---------- purge ----------
+$("#purgeBtn").onclick = async () => {
+  const jobs = [];
+  if (mode === "purge_everything") {
+    const names = [...selected].map(zoneName);
+    if (!confirm(`Purge EVERYTHING cached for:\n\n${names.join("\n")}\n\nContinue?`)) return;
+    for (const id of selected) jobs.push({ id, body: { purge_everything: true }, items: ["everything"] });
+  } else {
+    const { groups } = plan();
+    for (const [id, g] of groups)
+      for (let i = 0; i < g.length; i += BATCH) jobs.push({ id, body: { [mode]: g.slice(i, i + BATCH) }, items: g.slice(i, i + BATCH) });
+  }
+  if (!jobs.length) return;
+  $("#purgeBtn").disabled = true; $("#busy").classList.remove("hidden"); banner($("#msg"), "", "");
+  let ok = 0, fail = 0;
+  for (const job of jobs) {
+    const j = await api(`/api/zones/${job.id}/purge`, { method: "POST", body: JSON.stringify(job.body) });
+    j.success ? ok++ : fail++;
+    addLog({ t: Date.now(), ok: !!j.success, zone: zoneName(job.id), mode, items: job.items, error: j.success ? null : errText(j) });
+  }
+  $("#busy").classList.add("hidden");
+  render();
+  if (!fail) {
+    banner($("#msg"), "ok", `Done — ${ok} purge request${ok > 1 ? "s" : ""} accepted by Cloudflare.`);
+    if (mode !== "purge_everything" && mode !== "tags") { $("#items").value = ""; LS.set("draft." + mode, ""); render(); }
+  } else banner($("#msg"), "err", `${fail} of ${ok + fail} requests failed — see History for details.`);
+};
+
+// ---------- history ----------
+const LABEL = { files: "URLs", hosts: "Hostnames", prefixes: "Prefixes", tags: "Tags", purge_everything: "Everything" };
+function addLog(e) { const l = LS.get("log", []); l.unshift(e); LS.set("log", l.slice(0, 200)); renderLog(); }
+function renderLog() {
+  const l = LS.get("log", []);
+  $("#log").innerHTML = l.length ? l.map((e) => `
+    <div class="entry">
+      <span class="${e.ok ? "ok" : "err"}">${e.ok ? "✓" : "✕"}</span>
+      <div><b>${esc(e.zone)}</b> · ${LABEL[e.mode] || e.mode}${e.mode !== "purge_everything" ? ` (${e.items.length})` : ""}
+        <div class="detail">${e.mode !== "purge_everything" ? esc(e.items.slice(0, 5).join("  ")) + (e.items.length > 5 ? ` … +${e.items.length - 5} more` : "") : ""}${e.error ? `<div style="color:var(--err)">${esc(e.error)}</div>` : ""}</div>
+      </div>
+      <span class="muted small">${new Date(e.t).toLocaleString()}</span>
+    </div>`).join("") : '<p class="muted small">No purges yet.</p>';
+}
+$("#clearLog").onclick = () => { LS.set("log", []); renderLog(); };
+
+$("#items").value = LS.get("draft." + mode, "");
+renderLog(); render(); init();
+</script>
+</body>
+</html>

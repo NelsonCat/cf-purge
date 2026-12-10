@@ -1,0 +1,12 @@
+# Secrets and local data - never commit
+web/app/config.php
+web/app/*.sqlite
+web/app/*.sqlite3
+cf-purge/config.json
+.env
+
+# OS / editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

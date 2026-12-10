@@ -1,0 +1,451 @@
+<?php
+// JSON API for the Cache Purge app.  api.php?a=<action>
+declare(strict_types=1);
+
+require __DIR__ . '/app/bootstrap.php';
+require __DIR__ . '/app/cloudflare.php';
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
+
+function out(array $data, int $status = 200): void
+{
+    http_response_code($status);
+    echo json_encode(['ok' => true] + $data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+function fail(string $msg, int $status = 400): void
+{
+    http_response_code($status);
+    echo json_encode(['ok' => false, 'error' => $msg], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if (!is_installed()) fail('The app is not installed yet. Open install.php.', 503);
+
+try {
+    start_session();
+    $action = (string)($_GET['a'] ?? '');
+    $method = $_SERVER['REQUEST_METHOD'];
+    $in = [];
+
+    if ($method === 'POST') {
+        // CSRF: every POST must carry the session's token in a header (cross-site forms cannot set headers).
+        if (!hash_equals(csrf_token(), (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) fail('Session expired. Reload the page.', 419);
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (!is_array($in)) $in = [];
+    } elseif ($method !== 'GET') {
+        fail('Method not allowed', 405);
+    }
+
+    // ---------- public ----------
+    if ($action === 'me' && $method === 'GET') {
+        out(['user' => current_user(), 'csrf' => csrf_token()]);
+    }
+    if ($action === 'login' && $method === 'POST') action_login($in);
+
+    // ---------- signed in ----------
+    $me = current_user();
+    if (!$me) fail('Please sign in.', 401);
+
+    if ($action === 'logout' && $method === 'POST') {
+        $_SESSION = [];
+        session_regenerate_id(true);
+        out([]);
+    }
+    if ($action === 'change_password' && $method === 'POST') action_change_password($me, $in);
+    if ($me['must_change_pw']) fail('You must change your password first.', 403);
+
+    $routes = [
+        'GET zones' => 'action_zones',
+        'POST purge' => 'action_purge',
+        'GET history' => 'action_history',
+        'GET tokens' => 'action_tokens',
+        'POST token_add' => 'action_token_add',
+        'POST token_refresh' => 'action_token_refresh',
+        'POST token_delete' => 'action_token_delete',
+        // admin only
+        'GET users' => 'admin_users',
+        'POST user_create' => 'admin_user_create',
+        'POST user_update' => 'admin_user_update',
+        'POST user_delete' => 'admin_user_delete',
+        'GET access' => 'admin_access',
+        'POST access_set' => 'admin_access_set',
+    ];
+    $fn = $routes["$method $action"] ?? null;
+    if (!$fn) fail('Unknown action', 404);
+    if (str_starts_with($fn, 'admin_') && !$me['is_admin']) fail('Admins only.', 403);
+    $fn($me, $in);
+} catch (Throwable $e) {
+    error_log('[cf-purge] ' . $e);
+    fail('Server error: ' . $e->getMessage(), 500);
+}
+
+// =====================================================================
+// Auth
+// =====================================================================
+
+function action_login(array $in): void
+{
+    $username = strtolower(trim((string)($in['username'] ?? '')));
+    $password = (string)($in['password'] ?? '');
+    $ip = client_ip();
+    $since = gmdate('Y-m-d H:i:s', time() - 900);
+
+    q('DELETE FROM cfp_login_attempts WHERE created_at < ?', [gmdate('Y-m-d H:i:s', time() - 86400)]);
+    $byIp = (int)q('SELECT COUNT(*) FROM cfp_login_attempts WHERE ip = ? AND created_at > ?', [$ip, $since])->fetchColumn();
+    $byUser = (int)q('SELECT COUNT(*) FROM cfp_login_attempts WHERE username = ? AND created_at > ?', [$username, $since])->fetchColumn();
+    if ($byIp >= 20 || $byUser >= 5) fail('Too many failed sign-in attempts. Try again in 15 minutes.', 429);
+
+    $u = q('SELECT id, password_hash, active FROM cfp_users WHERE username = ?', [$username])->fetch();
+    // Always run a hash check so timing does not reveal whether the username exists.
+    $hash = $u['password_hash'] ?? password_hash(random_bytes(12), PASSWORD_DEFAULT);
+    $valid = password_verify($password, $hash) && $u && (int)$u['active'] === 1;
+    if (!$valid) {
+        q('INSERT INTO cfp_login_attempts (ip, username, created_at) VALUES (?, ?, ?)', [$ip, $username, now()]);
+        fail('Wrong username or password.', 401);
+    }
+    q('DELETE FROM cfp_login_attempts WHERE username = ?', [$username]);
+    if (password_needs_rehash($hash, PASSWORD_DEFAULT)) {
+        q('UPDATE cfp_users SET password_hash = ? WHERE id = ?', [password_hash($password, PASSWORD_DEFAULT), $u['id']]);
+    }
+    q('UPDATE cfp_users SET last_login = ? WHERE id = ?', [now(), $u['id']]);
+    session_regenerate_id(true);
+    $_SESSION['uid'] = (int)$u['id'];
+    unset($_SESSION['csrf']);
+    out(['user' => current_user(), 'csrf' => csrf_token()]);
+}
+
+function check_password_strength(string $pw): void
+{
+    if (strlen($pw) < 10) fail('Password must be at least 10 characters.');
+    if (strlen($pw) > 200) fail('Password is too long.');
+}
+
+function action_change_password(array $me, array $in): void
+{
+    $cur = (string)($in['current'] ?? '');
+    $new = (string)($in['new'] ?? '');
+    $hash = q('SELECT password_hash FROM cfp_users WHERE id = ?', [$me['id']])->fetchColumn();
+    if (!password_verify($cur, (string)$hash)) fail('Current password is wrong.');
+    check_password_strength($new);
+    if ($new === $cur) fail('New password must be different.');
+    q('UPDATE cfp_users SET password_hash = ?, must_change_pw = 0 WHERE id = ?', [password_hash($new, PASSWORD_DEFAULT), $me['id']]);
+    session_regenerate_id(true);
+    out(['user' => current_user(true)]);
+}
+
+// =====================================================================
+// Zones & purge
+// =====================================================================
+
+/** Every zone this user may purge, one row per (token, zone). */
+function accessible_zones(array $me): array
+{
+    $cols = 't.id AS token_id, t.label AS token_label, t.owner_id, z.zone_id, z.zone_name, z.plan, z.status';
+    $rows = q("SELECT $cols FROM cfp_tokens t JOIN cfp_token_zones z ON z.token_id = t.id WHERE t.owner_id = ?", [$me['id']])->fetchAll();
+    if ($me['is_admin']) {
+        $shared = q("SELECT $cols FROM cfp_tokens t JOIN cfp_token_zones z ON z.token_id = t.id WHERE t.owner_id IS NULL")->fetchAll();
+    } else {
+        $shared = q("SELECT DISTINCT $cols FROM cfp_access a
+            JOIN cfp_tokens t ON t.id = a.token_id AND t.owner_id IS NULL
+            JOIN cfp_token_zones z ON z.token_id = t.id AND (a.zone_id = '*' OR a.zone_id = z.zone_id)
+            WHERE a.user_id = ?", [$me['id']])->fetchAll();
+    }
+    $out = [];
+    foreach (array_merge($rows, $shared) as $r) {
+        $out[] = [
+            'token_id' => (int)$r['token_id'],
+            'token_label' => $r['token_label'],
+            'personal' => $r['owner_id'] !== null,
+            'zone_id' => $r['zone_id'],
+            'name' => $r['zone_name'],
+            'plan' => $r['plan'],
+            'status' => $r['status'],
+        ];
+    }
+    usort($out, fn($a, $b) => [$a['name'], $a['personal']] <=> [$b['name'], $b['personal']]);
+    return $out;
+}
+
+function action_zones(array $me): void
+{
+    out(['zones' => accessible_zones($me)]);
+}
+
+function host_in_zone(string $host, string $zone): bool
+{
+    $host = strtolower($host);
+    return $host === $zone || str_ends_with($host, '.' . $zone);
+}
+
+function action_purge(array $me, array $in): void
+{
+    $tokenId = (int)($in['token_id'] ?? 0);
+    $zoneId = (string)($in['zone_id'] ?? '');
+    $mode = (string)($in['mode'] ?? '');
+    $items = $in['items'] ?? [];
+
+    $zone = null;
+    foreach (accessible_zones($me) as $z) {
+        if ($z['token_id'] === $tokenId && $z['zone_id'] === $zoneId) { $zone = $z; break; }
+    }
+    if (!$zone) fail('You do not have access to that zone.', 403);
+
+    $modes = ['purge_everything', 'files', 'hosts', 'prefixes', 'tags'];
+    if (!in_array($mode, $modes, true)) fail('Unknown purge type.');
+
+    if ($mode === 'purge_everything') {
+        $body = ['purge_everything' => true];
+        $items = [];
+    } else {
+        if (!is_array($items) || !$items) fail('Nothing to purge.');
+        if (count($items) > 30) fail('At most 30 items per request.');
+        $clean = [];
+        foreach ($items as $it) {
+            if (!is_string($it) || $it === '' || strlen($it) > 2048) fail('Invalid item.');
+            $it = trim($it);
+            if ($mode === 'files') {
+                $host = parse_url($it, PHP_URL_HOST);
+                if (!preg_match('#^https?://#i', $it) || !$host) fail("Not a valid URL: $it");
+                if (!host_in_zone($host, $zone['name'])) fail("$it is not in zone {$zone['name']}.");
+            } elseif ($mode === 'hosts' || $mode === 'prefixes') {
+                $it = preg_replace('#^https?://#i', '', $it);
+                $host = explode('/', $it, 2)[0];
+                if (!host_in_zone($host, $zone['name'])) fail("$it is not in zone {$zone['name']}.");
+            }
+            $clean[] = $it;
+        }
+        $items = $clean;
+        $body = [$mode => $items];
+    }
+
+    $enc = q('SELECT token_enc FROM cfp_tokens WHERE id = ?', [$tokenId])->fetchColumn();
+    $j = cf_request(decrypt_secret((string)$enc), 'POST', '/zones/' . rawurlencode($zoneId) . '/purge_cache', $body);
+    $ok = !empty($j['success']);
+    $err = $ok ? null : cf_error($j);
+
+    q('INSERT INTO cfp_log (user_id, username, token_id, token_label, zone_id, zone_name, mode, items, item_count, success, error, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+        $me['id'], $me['username'], $tokenId, $zone['token_label'], $zoneId, $zone['name'], $mode,
+        json_encode(array_slice($items, 0, 30), JSON_UNESCAPED_SLASHES), count($items), $ok ? 1 : 0, $err, now(),
+    ]);
+
+    if (!$ok) fail('Cloudflare: ' . $err, 502);
+    out([]);
+}
+
+function action_history(array $me): void
+{
+    $all = ($_GET['scope'] ?? '') === 'all' && $me['is_admin'];
+    $sql = 'SELECT id, username, token_label, zone_name, mode, items, item_count, success, error, created_at FROM cfp_log';
+    $rows = $all
+        ? q("$sql ORDER BY id DESC LIMIT 500")->fetchAll()
+        : q("$sql WHERE user_id = ? ORDER BY id DESC LIMIT 200", [$me['id']])->fetchAll();
+    foreach ($rows as &$r) {
+        $r['items'] = json_decode($r['items'], true) ?: [];
+        $r['success'] = (int)$r['success'] === 1;
+        $r['item_count'] = (int)$r['item_count'];
+        $r['created_at'] .= 'Z';
+    }
+    out(['entries' => $rows]);
+}
+
+// =====================================================================
+// Tokens (personal for everyone, shared for admins)
+// =====================================================================
+
+function token_row_out(array $t): array
+{
+    $count = (int)q('SELECT COUNT(*) FROM cfp_token_zones WHERE token_id = ?', [$t['id']])->fetchColumn();
+    return [
+        'id' => (int)$t['id'],
+        'label' => $t['label'],
+        'hint' => $t['token_hint'],
+        'shared' => $t['owner_id'] === null,
+        'zone_count' => $count,
+        'refreshed_at' => $t['zones_refreshed_at'] ? $t['zones_refreshed_at'] . 'Z' : null,
+    ];
+}
+
+function action_tokens(array $me): void
+{
+    $mine = q('SELECT * FROM cfp_tokens WHERE owner_id = ? ORDER BY label', [$me['id']])->fetchAll();
+    $shared = $me['is_admin'] ? q('SELECT * FROM cfp_tokens WHERE owner_id IS NULL ORDER BY label')->fetchAll() : [];
+    out([
+        'personal' => array_map('token_row_out', $mine),
+        'shared' => array_map('token_row_out', $shared),
+    ]);
+}
+
+/** Load a token the caller may manage. */
+function managed_token(array $me, int $id): array
+{
+    $t = q('SELECT * FROM cfp_tokens WHERE id = ?', [$id])->fetch();
+    if (!$t) fail('Token not found.', 404);
+    $mine = $t['owner_id'] !== null && (int)$t['owner_id'] === $me['id'];
+    $sharedAdmin = $t['owner_id'] === null && $me['is_admin'];
+    if (!$mine && !$sharedAdmin) fail('Token not found.', 404);
+    return $t;
+}
+
+function store_zones(int $tokenId, array $zones): void
+{
+    $pdo = db();
+    $pdo->beginTransaction();
+    q('DELETE FROM cfp_token_zones WHERE token_id = ?', [$tokenId]);
+    $st = $pdo->prepare('INSERT INTO cfp_token_zones (token_id, zone_id, zone_name, plan, status) VALUES (?, ?, ?, ?, ?)');
+    foreach ($zones as $z) $st->execute([$tokenId, $z['id'], $z['name'], $z['plan'], $z['status']]);
+    q('UPDATE cfp_tokens SET zones_refreshed_at = ? WHERE id = ?', [now(), $tokenId]);
+    $pdo->commit();
+}
+
+function action_token_add(array $me, array $in): void
+{
+    $label = trim((string)($in['label'] ?? ''));
+    $token = trim((string)($in['token'] ?? ''));
+    $shared = !empty($in['shared']);
+    if ($shared && !$me['is_admin']) fail('Only admins can add shared tokens.', 403);
+    if ($label === '' || strlen($label) > 100) fail('Give the token a label (max 100 characters).');
+    if (!preg_match('/^[A-Za-z0-9_\-]{20,200}$/', $token)) fail('That does not look like a Cloudflare API token.');
+
+    $res = cf_list_zones($token);
+    if (!$res['ok']) fail('Cloudflare rejected the token: ' . $res['error']);
+    if (!$res['zones']) fail('The token works but cannot see any zones. Give it Zone · Zone · Read.');
+
+    q('INSERT INTO cfp_tokens (owner_id, label, token_enc, token_hint, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        [$shared ? null : $me['id'], $label, encrypt_secret($token), token_hint($token), $me['id'], now()]);
+    $id = (int)db()->lastInsertId();
+    store_zones($id, $res['zones']);
+    out(['zone_count' => count($res['zones'])]);
+}
+
+function action_token_refresh(array $me, array $in): void
+{
+    $t = managed_token($me, (int)($in['id'] ?? 0));
+    $res = cf_list_zones(decrypt_secret($t['token_enc']));
+    if (!$res['ok']) fail('Cloudflare: ' . $res['error'], 502);
+    store_zones((int)$t['id'], $res['zones']);
+    out(['zone_count' => count($res['zones'])]);
+}
+
+function action_token_delete(array $me, array $in): void
+{
+    $t = managed_token($me, (int)($in['id'] ?? 0));
+    q('DELETE FROM cfp_token_zones WHERE token_id = ?', [$t['id']]);
+    q('DELETE FROM cfp_access WHERE token_id = ?', [$t['id']]);
+    q('DELETE FROM cfp_tokens WHERE id = ?', [$t['id']]);
+    out([]);
+}
+
+// =====================================================================
+// Admin: users & access
+// =====================================================================
+
+function admin_users(array $me): void
+{
+    $rows = q('SELECT u.id, u.username, u.is_admin, u.active, u.must_change_pw, u.created_at, u.last_login,
+        (SELECT COUNT(*) FROM cfp_access a WHERE a.user_id = u.id) AS grants
+        FROM cfp_users u ORDER BY u.username')->fetchAll();
+    foreach ($rows as &$r) {
+        foreach (['id', 'grants'] as $k) $r[$k] = (int)$r[$k];
+        foreach (['is_admin', 'active', 'must_change_pw'] as $k) $r[$k] = (int)$r[$k] === 1;
+        $r['last_login'] = $r['last_login'] ? $r['last_login'] . 'Z' : null;
+    }
+    out(['users' => $rows]);
+}
+
+function admin_user_create(array $me, array $in): void
+{
+    $username = strtolower(trim((string)($in['username'] ?? '')));
+    $password = (string)($in['password'] ?? '');
+    if (!preg_match('/^[a-z0-9._@\-]{3,64}$/', $username)) fail('Username: 3–64 characters, letters, numbers, . _ - @ only.');
+    check_password_strength($password);
+    if (q('SELECT 1 FROM cfp_users WHERE username = ?', [$username])->fetchColumn()) fail('That username is taken.');
+    q('INSERT INTO cfp_users (username, password_hash, is_admin, active, must_change_pw, created_at) VALUES (?, ?, ?, 1, 1, ?)',
+        [$username, password_hash($password, PASSWORD_DEFAULT), !empty($in['is_admin']) ? 1 : 0, now()]);
+    out(['id' => (int)db()->lastInsertId()]);
+}
+
+function admin_count(): int
+{
+    return (int)q('SELECT COUNT(*) FROM cfp_users WHERE is_admin = 1 AND active = 1')->fetchColumn();
+}
+
+function admin_user_update(array $me, array $in): void
+{
+    $id = (int)($in['id'] ?? 0);
+    $u = q('SELECT * FROM cfp_users WHERE id = ?', [$id])->fetch();
+    if (!$u) fail('User not found.', 404);
+    $self = $id === $me['id'];
+
+    if (array_key_exists('is_admin', $in)) {
+        $v = $in['is_admin'] ? 1 : 0;
+        if (!$v && $self) fail('You cannot remove your own admin role.');
+        q('UPDATE cfp_users SET is_admin = ? WHERE id = ?', [$v, $id]);
+    }
+    if (array_key_exists('active', $in)) {
+        $v = $in['active'] ? 1 : 0;
+        if (!$v && $self) fail('You cannot disable yourself.');
+        q('UPDATE cfp_users SET active = ? WHERE id = ?', [$v, $id]);
+    }
+    if (array_key_exists('password', $in)) {
+        $pw = (string)$in['password'];
+        check_password_strength($pw);
+        q('UPDATE cfp_users SET password_hash = ?, must_change_pw = 1 WHERE id = ?', [password_hash($pw, PASSWORD_DEFAULT), $id]);
+    }
+    out([]);
+}
+
+function admin_user_delete(array $me, array $in): void
+{
+    $id = (int)($in['id'] ?? 0);
+    if ($id === $me['id']) fail('You cannot delete yourself.');
+    $ids = q('SELECT id FROM cfp_tokens WHERE owner_id = ?', [$id])->fetchAll(PDO::FETCH_COLUMN);
+    foreach ($ids as $tid) q('DELETE FROM cfp_token_zones WHERE token_id = ?', [$tid]);
+    q('DELETE FROM cfp_tokens WHERE owner_id = ?', [$id]);
+    q('DELETE FROM cfp_access WHERE user_id = ?', [$id]);
+    q('DELETE FROM cfp_users WHERE id = ?', [$id]);
+    out([]);
+}
+
+function admin_access(array $me): void
+{
+    $uid = (int)($_GET['user_id'] ?? 0);
+    $tokens = q('SELECT id, label FROM cfp_tokens WHERE owner_id IS NULL ORDER BY label')->fetchAll();
+    foreach ($tokens as &$t) {
+        $t['id'] = (int)$t['id'];
+        $t['zones'] = q('SELECT zone_id, zone_name FROM cfp_token_zones WHERE token_id = ? ORDER BY zone_name', [$t['id']])->fetchAll();
+    }
+    $grants = q('SELECT token_id, zone_id FROM cfp_access WHERE user_id = ?', [$uid])->fetchAll();
+    foreach ($grants as &$g) $g['token_id'] = (int)$g['token_id'];
+    out(['tokens' => $tokens, 'grants' => $grants]);
+}
+
+function admin_access_set(array $me, array $in): void
+{
+    $uid = (int)($in['user_id'] ?? 0);
+    if (!q('SELECT 1 FROM cfp_users WHERE id = ?', [$uid])->fetchColumn()) fail('User not found.', 404);
+    $grants = $in['grants'] ?? [];
+    if (!is_array($grants)) fail('Bad grants.');
+    $sharedIds = array_map('intval', q('SELECT id FROM cfp_tokens WHERE owner_id IS NULL')->fetchAll(PDO::FETCH_COLUMN));
+
+    $pdo = db();
+    $pdo->beginTransaction();
+    q('DELETE FROM cfp_access WHERE user_id = ?', [$uid]);
+    $st = $pdo->prepare('INSERT INTO cfp_access (user_id, token_id, zone_id) VALUES (?, ?, ?)');
+    $seen = [];
+    foreach ($grants as $g) {
+        $tid = (int)($g['token_id'] ?? 0);
+        $zid = (string)($g['zone_id'] ?? '');
+        if (!in_array($tid, $sharedIds, true)) continue;
+        if ($zid !== '*' && !preg_match('/^[a-f0-9]{32}$/', $zid)) continue;
+        if (isset($seen["$tid:$zid"])) continue;
+        $seen["$tid:$zid"] = true;
+        $st->execute([$uid, $tid, $zid]);
+    }
+    $pdo->commit();
+    out([]);
+}
