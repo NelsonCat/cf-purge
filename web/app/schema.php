@@ -73,5 +73,51 @@ function schema_sql(string $driver): array
             username VARCHAR(64) NOT NULL,
             created_at DATETIME NOT NULL
         )$eng",
+
+        "CREATE TABLE IF NOT EXISTS cfp_meta (
+            k VARCHAR(50) NOT NULL PRIMARY KEY,
+            v VARCHAR(255) NOT NULL
+        )$eng",
     ];
+}
+
+const SCHEMA_VERSION = 2;
+
+/**
+ * Bring an existing database up to SCHEMA_VERSION. Safe to call on every request:
+ * after the first run it costs one small SELECT.
+ */
+function migrate(PDO $pdo): void
+{
+    try {
+        $v = (int)$pdo->query("SELECT v FROM cfp_meta WHERE k = 'schema'")->fetchColumn();
+    } catch (Throwable $e) {
+        $v = 0; // cfp_meta missing: installed before migrations existed
+    }
+    if ($v >= SCHEMA_VERSION) return;
+
+    $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+    $eng = $driver === 'sqlite' ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4';
+    $pdo->exec("CREATE TABLE IF NOT EXISTS cfp_meta (k VARCHAR(50) NOT NULL PRIMARY KEY, v VARCHAR(255) NOT NULL)$eng");
+
+    if ($v < 2) {
+        // Token expiry and health, read from Cloudflare's token verify endpoint.
+        $cols = [
+            'expires_on' => 'DATETIME NULL',          // UTC; NULL = no expiry / unknown
+            'token_status' => 'VARCHAR(20) NULL',     // active | expired | disabled | invalid | NULL (unknown)
+            'status_checked_at' => 'DATETIME NULL',
+        ];
+        foreach ($cols as $name => $type) {
+            try {
+                $pdo->exec("ALTER TABLE cfp_tokens ADD COLUMN $name $type");
+            } catch (Throwable $e) {
+                // Column already exists (e.g. a half-finished earlier run): ignore.
+            }
+        }
+    }
+
+    $set = $driver === 'sqlite'
+        ? "INSERT OR REPLACE INTO cfp_meta (k, v) VALUES ('schema', ?)"
+        : "REPLACE INTO cfp_meta (k, v) VALUES ('schema', ?)";
+    $pdo->prepare($set)->execute([(string)SCHEMA_VERSION]);
 }

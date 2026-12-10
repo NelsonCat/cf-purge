@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 require __DIR__ . '/app/bootstrap.php';
 require __DIR__ . '/app/cloudflare.php';
+require __DIR__ . '/app/schema.php';
+
+const EXPIRY_WARN_DAYS = 14; // warn this many days before a token expires
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -26,6 +29,7 @@ function fail(string $msg, int $status = 400): void
 if (!is_installed()) fail('The app is not installed yet. Open install.php.', 503);
 
 try {
+    migrate(db());
     start_session();
     $action = (string)($_GET['a'] ?? '');
     $method = $_SERVER['REQUEST_METHOD'];
@@ -63,7 +67,9 @@ try {
         'POST purge' => 'action_purge',
         'GET history' => 'action_history',
         'GET tokens' => 'action_tokens',
+        'GET alerts' => 'action_alerts',
         'POST token_add' => 'action_token_add',
+        'POST token_replace' => 'action_token_replace',
         'POST token_refresh' => 'action_token_refresh',
         'POST token_delete' => 'action_token_delete',
         // admin only
@@ -222,10 +228,21 @@ function action_purge(array $me, array $in): void
         $body = [$mode => $items];
     }
 
-    $enc = q('SELECT token_enc FROM cfp_tokens WHERE id = ?', [$tokenId])->fetchColumn();
-    $j = cf_request(decrypt_secret((string)$enc), 'POST', '/zones/' . rawurlencode($zoneId) . '/purge_cache', $body);
+    $trow = q('SELECT * FROM cfp_tokens WHERE id = ?', [$tokenId])->fetch();
+    $secret = decrypt_secret((string)$trow['token_enc']);
+    $j = cf_request($secret, 'POST', '/zones/' . rawurlencode($zoneId) . '/purge_cache', $body);
     $ok = !empty($j['success']);
     $err = $ok ? null : cf_error($j);
+
+    if ($ok && $trow['token_status'] !== 'active') {
+        q('UPDATE cfp_tokens SET token_status = ?, status_checked_at = ? WHERE id = ?', ['active', now(), $tokenId]);
+    }
+    if (!$ok && cf_is_auth_error($j)) {
+        // Find out whether the token itself has expired or been revoked, and say so plainly.
+        $trow = check_token_health($trow, $secret);
+        $explain = token_problem_message($trow, $me);
+        if ($explain) $err = $explain . ' (Cloudflare said: ' . $err . ')';
+    }
 
     q('INSERT INTO cfp_log (user_id, username, token_id, token_label, zone_id, zone_name, mode, items, item_count, success, error, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [
@@ -233,7 +250,7 @@ function action_purge(array $me, array $in): void
         json_encode(array_slice($items, 0, 30), JSON_UNESCAPED_SLASHES), count($items), $ok ? 1 : 0, $err, now(),
     ]);
 
-    if (!$ok) fail('Cloudflare: ' . $err, 502);
+    if (!$ok) fail(str_starts_with($err, 'The Cloudflare token') ? $err : 'Cloudflare: ' . $err, 502);
     out([]);
 }
 
@@ -257,9 +274,60 @@ function action_history(array $me): void
 // Tokens (personal for everyone, shared for admins)
 // =====================================================================
 
+/**
+ * Health of a stored token, worked out from what we last heard from Cloudflare plus the clock.
+ * @return array{state:string, days_left:?int}  state: ok | expiring | expired | invalid | unknown
+ */
+function token_state(array $t): array
+{
+    $exp = $t['expires_on'] ?? null;
+    $left = $exp ? (int)round((strtotime($exp . ' UTC') - time()) / 86400) : null;
+    $status = $t['token_status'] ?? null;
+    if ($status === 'expired' || ($exp && strtotime($exp . ' UTC') <= time())) return ['state' => 'expired', 'days_left' => $left];
+    if ($status === 'invalid' || $status === 'disabled') return ['state' => 'invalid', 'days_left' => $left];
+    if ($exp && $left !== null && $left < EXPIRY_WARN_DAYS) return ['state' => 'expiring', 'days_left' => $left];
+    if ($status === null) return ['state' => 'unknown', 'days_left' => $left];
+    return ['state' => 'ok', 'days_left' => $left];
+}
+
+/** Re-check a token with Cloudflare and store the result. Returns the updated row. */
+function check_token_health(array $t, ?string $secret = null): array
+{
+    $secret ??= decrypt_secret($t['token_enc']);
+    $v = cf_verify_token($secret);
+    if (!$v['reachable']) return $t; // Cloudflare unreachable: keep what we knew.
+    // Keep a known expiry date when Cloudflare just says "invalid" (it no longer tells us the date).
+    $exp = $v['expires_on'] ?? ($v['status'] === 'invalid' ? ($t['expires_on'] ?? null) : null);
+    $status = $v['status'];
+    if ($status === 'invalid' && $exp && strtotime($exp . ' UTC') <= time()) $status = 'expired';
+    q('UPDATE cfp_tokens SET token_status = ?, expires_on = ?, status_checked_at = ? WHERE id = ?', [$status, $exp, now(), $t['id']]);
+    $t['token_status'] = $status;
+    $t['expires_on'] = $exp;
+    $t['status_checked_at'] = now();
+    return $t;
+}
+
+/** A plain-English explanation of a broken token, or null if the token looks fine. */
+function token_problem_message(array $t, array $me): ?string
+{
+    $s = token_state($t);
+    $canFix = $t['owner_id'] === null ? $me['is_admin'] : (int)$t['owner_id'] === $me['id'];
+    $fix = $canFix ? 'Replace it under Tokens.' : 'Ask an admin to replace it.';
+    $name = '“' . $t['label'] . '”';
+    if ($s['state'] === 'expired') {
+        $when = $t['expires_on'] ? ' on ' . gmdate('j M Y', strtotime($t['expires_on'] . ' UTC')) : '';
+        return "The Cloudflare token $name expired$when. $fix";
+    }
+    if ($s['state'] === 'invalid') {
+        return "The Cloudflare token $name is no longer accepted by Cloudflare (it may have been rolled, revoked or deleted). $fix";
+    }
+    return null;
+}
+
 function token_row_out(array $t): array
 {
     $count = (int)q('SELECT COUNT(*) FROM cfp_token_zones WHERE token_id = ?', [$t['id']])->fetchColumn();
+    $s = token_state($t);
     return [
         'id' => (int)$t['id'],
         'label' => $t['label'],
@@ -267,7 +335,32 @@ function token_row_out(array $t): array
         'shared' => $t['owner_id'] === null,
         'zone_count' => $count,
         'refreshed_at' => $t['zones_refreshed_at'] ? $t['zones_refreshed_at'] . 'Z' : null,
+        'expires_on' => $t['expires_on'] ? $t['expires_on'] . 'Z' : null,
+        'state' => $s['state'],
+        'days_left' => $s['days_left'],
+        'checked_at' => $t['status_checked_at'] ? $t['status_checked_at'] . 'Z' : null,
     ];
+}
+
+/** Tokens this user is responsible for that are expired, broken, or expiring soon. */
+function action_alerts(array $me): void
+{
+    $rows = q('SELECT * FROM cfp_tokens WHERE owner_id = ?', [$me['id']])->fetchAll();
+    if ($me['is_admin']) $rows = array_merge($rows, q('SELECT * FROM cfp_tokens WHERE owner_id IS NULL')->fetchAll());
+    $alerts = [];
+    foreach ($rows as $t) {
+        $s = token_state($t);
+        $kind = $t['owner_id'] === null ? 'shared' : 'personal';
+        if ($s['state'] === 'expired' || $s['state'] === 'invalid') {
+            $alerts[] = ['level' => 'err', 'token_id' => (int)$t['id'], 'message' => token_problem_message($t, $me)];
+        } elseif ($s['state'] === 'expiring') {
+            $d = $s['days_left'];
+            $when = $d <= 0 ? 'today' : ($d === 1 ? 'tomorrow' : "in $d days");
+            $alerts[] = ['level' => 'warn', 'token_id' => (int)$t['id'], 'message' =>
+                "The $kind Cloudflare token “{$t['label']}” expires $when (" . gmdate('j M Y', strtotime($t['expires_on'] . ' UTC')) . '). Replace it under Tokens before then.'];
+        }
+    }
+    out(['alerts' => $alerts]);
 }
 
 function action_tokens(array $me): void
@@ -302,6 +395,24 @@ function store_zones(int $tokenId, array $zones): void
     $pdo->commit();
 }
 
+/**
+ * Check a new token value with Cloudflare before storing it.
+ * @return array{zones:array, verify:array}
+ */
+function vet_new_token(string $token): array
+{
+    if (!preg_match('/^[A-Za-z0-9_\-]{20,200}$/', $token)) fail('That does not look like a Cloudflare API token.');
+    $res = cf_list_zones($token);
+    if (!$res['ok']) fail('Cloudflare rejected the token: ' . $res['error']);
+    if (!$res['zones']) {
+        fail('Cloudflare accepted the token, but it is not applied to any zones. In Cloudflare, edit the token\'s Zone policy: '
+            . 'give it Zone → Read and Cache Purge permissions, and set its Resources to All zones (or the account / zones you want).');
+    }
+    $v = cf_verify_token($token);
+    if ($v['status'] === 'expired') fail('That token has already expired.');
+    return ['zones' => $res['zones'], 'verify' => $v];
+}
+
 function action_token_add(array $me, array $in): void
 {
     $label = trim((string)($in['label'] ?? ''));
@@ -309,24 +420,48 @@ function action_token_add(array $me, array $in): void
     $shared = !empty($in['shared']);
     if ($shared && !$me['is_admin']) fail('Only admins can add shared tokens.', 403);
     if ($label === '' || strlen($label) > 100) fail('Give the token a label (max 100 characters).');
-    if (!preg_match('/^[A-Za-z0-9_\-]{20,200}$/', $token)) fail('That does not look like a Cloudflare API token.');
+    $vet = vet_new_token($token);
 
-    $res = cf_list_zones($token);
-    if (!$res['ok']) fail('Cloudflare rejected the token: ' . $res['error']);
-    if (!$res['zones']) fail('The token works but cannot see any zones. Give it Zone · Zone · Read.');
-
-    q('INSERT INTO cfp_tokens (owner_id, label, token_enc, token_hint, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        [$shared ? null : $me['id'], $label, encrypt_secret($token), token_hint($token), $me['id'], now()]);
+    q('INSERT INTO cfp_tokens (owner_id, label, token_enc, token_hint, created_by, created_at, expires_on, token_status, status_checked_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [$shared ? null : $me['id'], $label, encrypt_secret($token), token_hint($token), $me['id'], now(),
+         $vet['verify']['expires_on'], $vet['verify']['status'] ?? 'active', now()]);
     $id = (int)db()->lastInsertId();
-    store_zones($id, $res['zones']);
-    out(['zone_count' => count($res['zones'])]);
+    store_zones($id, $vet['zones']);
+    out(['zone_count' => count($vet['zones']), 'expires_on' => $vet['verify']['expires_on'] ? $vet['verify']['expires_on'] . 'Z' : null]);
+}
+
+/** Swap in a new token value, keeping the label, zone list refresh, and every user's access grants. */
+function action_token_replace(array $me, array $in): void
+{
+    $t = managed_token($me, (int)($in['id'] ?? 0));
+    $token = trim((string)($in['token'] ?? ''));
+    $vet = vet_new_token($token);
+
+    $old = array_column(q('SELECT zone_id FROM cfp_token_zones WHERE token_id = ?', [$t['id']])->fetchAll(), 'zone_id');
+    $new = array_column($vet['zones'], 'id');
+    $missing = array_values(array_diff($old, $new));
+
+    q('UPDATE cfp_tokens SET token_enc = ?, token_hint = ?, expires_on = ?, token_status = ?, status_checked_at = ? WHERE id = ?',
+        [encrypt_secret($token), token_hint($token), $vet['verify']['expires_on'], $vet['verify']['status'] ?? 'active', now(), $t['id']]);
+    store_zones((int)$t['id'], $vet['zones']);
+    out([
+        'zone_count' => count($vet['zones']),
+        'missing_zones' => count($missing), // zones the old token could see but the new one cannot
+        'expires_on' => $vet['verify']['expires_on'] ? $vet['verify']['expires_on'] . 'Z' : null,
+    ]);
 }
 
 function action_token_refresh(array $me, array $in): void
 {
     $t = managed_token($me, (int)($in['id'] ?? 0));
-    $res = cf_list_zones(decrypt_secret($t['token_enc']));
-    if (!$res['ok']) fail('Cloudflare: ' . $res['error'], 502);
+    $secret = decrypt_secret($t['token_enc']);
+    $t = check_token_health($t, $secret);
+    $res = cf_list_zones($secret);
+    if (!$res['ok']) {
+        $explain = token_problem_message($t, $me);
+        fail($explain ?: 'Cloudflare: ' . $res['error'], 502);
+    }
     store_zones((int)$t['id'], $res['zones']);
     out(['zone_count' => count($res['zones'])]);
 }

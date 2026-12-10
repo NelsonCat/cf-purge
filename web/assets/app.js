@@ -6,7 +6,8 @@
   const fmt = (t) => (t ? new Date(t.replace(" ", "T")).toLocaleString() : "—");
   const BATCH = 30;
 
-  const S = { me: null, csrf: "", zones: [], mode: "files" };
+  const S = { me: null, csrf: "", zones: [], mode: "files", alerts: [] };
+  const fmtDate = (t) => (t ? new Date(t.replace(" ", "T")).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "");
 
   // ---------- storage scoped per user ----------
   const LS = {
@@ -62,7 +63,21 @@
     $("#who").textContent = me ? me.username + (me.is_admin ? " (admin)" : "") : "";
     $("#logout").classList.toggle("hidden", !me);
   }
-  $("#logout").onclick = async () => { await api("logout", {}); S.me = null; location.hash = ""; render(); };
+  $("#logout").onclick = async () => { await api("logout", {}); S.me = null; S.alerts = []; location.hash = ""; render(); };
+
+  // ---------- token alerts (expired / expiring / broken tokens this user looks after) ----------
+  async function loadAlerts() {
+    const j = await api("alerts");
+    S.alerts = j.ok ? j.alerts : [];
+    renderAlerts();
+  }
+  function renderAlerts() {
+    const show = S.me && !S.me.must_change_pw && S.alerts.length;
+    const onTokens = currentView() === "tokens";
+    $("#alerts").innerHTML = show
+      ? S.alerts.map((a) => `<div class="banner ${a.level}"><span>${a.level === "err" ? "⚠ " : ""}${h(a.message)}</span>${onTokens ? "" : '<a href="#tokens">Open Tokens</a>'}</div>`).join("")
+      : "";
+  }
 
   function currentView() {
     const v = location.hash.slice(1) || "purge";
@@ -77,6 +92,7 @@
     root.onclick = null;
     closeModal();
     renderHeader();
+    renderAlerts();
     if (!S.me) return viewLogin();
     if (S.me.must_change_pw) return viewForcePassword();
     ({ purge: viewPurge, history: viewHistory, tokens: viewTokens, account: viewAccount, users: viewUsers, activity: viewActivity })[currentView()]();
@@ -145,7 +161,7 @@
 
   async function afterLogin() {
     S.mode = LS.get("mode", "files");
-    if (!S.me.must_change_pw) await loadZones();
+    if (!S.me.must_change_pw) await Promise.all([loadZones(), loadAlerts()]);
     render();
   }
 
@@ -339,6 +355,7 @@
       } else {
         $("#msg").innerHTML = banner("err", `${errors.length} of ${jobs.length} requests failed:\n` + errors.join("\n"));
         $("#msg .banner").style.whiteSpace = "pre-line";
+        loadAlerts(); // a failed purge may have revealed an expired token
       }
       update();
     };
@@ -378,8 +395,20 @@
   // =====================================================================
   // Tokens
   // =====================================================================
-  const TOKEN_HELP = `Create one at <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">Cloudflare → My Profile → API Tokens</a>
-    → Create Custom Token with <b>Zone · Cache Purge · Purge</b> and <b>Zone · Zone · Read</b>. Tokens are stored encrypted and never shown again.`;
+  const TOKEN_HELP = `In Cloudflare go to <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">User settings → API tokens</a> → Create token →
+    <b>Start with a Zone policy</b>. Tick <b>Zone → Read</b> (DNS &amp; Zones) and <b>Cache Purge</b> (Cache &amp; Performance), and set Resources to the zones it should cover.
+    Tokens are stored encrypted and never shown again.`;
+
+  function tokenStatus(t) {
+    const exp = t.expires_on ? fmtDate(t.expires_on) : "";
+    switch (t.state) {
+      case "expired": return `<span class="chip err">Expired</span>${exp ? `<div class="muted small">${h(exp)}</div>` : ""}`;
+      case "invalid": return '<span class="chip err">Rejected</span><div class="muted small">rolled, revoked or deleted</div>';
+      case "expiring": return `<span class="chip warn">${t.days_left <= 0 ? "Expires today" : t.days_left === 1 ? "Expires tomorrow" : `Expires in ${t.days_left} days`}</span><div class="muted small">${h(exp)}</div>`;
+      case "unknown": return '<span class="chip muted">Not checked</span><div class="muted small">click Refresh</div>';
+      default: return `<span class="chip ok">Active</span><div class="muted small">${exp ? "expires " + h(exp) : "no expiry"}</div>`;
+    }
+  }
 
   function tokenSection(kind, list) {
     const shared = kind === "shared";
@@ -389,21 +418,29 @@
         ? "Shared tokens belong to the organisation. Admins can purge all their zones; other users only purge the zones you grant them under <a href=\"#users\">Users → Access</a>."
         : "Only you can use your personal tokens. You can purge every zone they can see."}</p>
       ${list.length ? `<div class="tablewrap"><table>
-        <tr><th>Label</th><th>Token</th><th>Zones</th><th>Zones refreshed</th><th></th></tr>
+        <tr><th>Label</th><th>Token</th><th>Status</th><th>Zones</th><th>Zones refreshed</th><th></th></tr>
         ${list.map((t) => `<tr>
-          <td>${h(t.label)}</td><td><code>${h(t.hint)}</code></td><td>${t.zone_count}</td><td>${h(fmt(t.refreshed_at))}</td>
-          <td style="text-align:right"><button class="sm" data-refresh="${t.id}">Refresh zones</button> <button class="sm" data-del="${t.id}" data-label="${h(t.label)}">Delete</button></td>
+          <td>${h(t.label)}</td><td><code>${h(t.hint)}</code></td><td>${tokenStatus(t)}</td><td>${t.zone_count}</td><td>${h(fmt(t.refreshed_at))}</td>
+          <td style="text-align:right" class="row" data-t='${h(JSON.stringify({ id: t.id, label: t.label, shared: t.shared }))}'>
+            <button class="sm ${t.state === "expired" || t.state === "invalid" || t.state === "expiring" ? "primary" : ""}" data-act="replace">Replace</button>
+            <button class="sm" data-act="refresh">Refresh</button>
+            <button class="sm" data-act="delete">Delete</button>
+          </td>
         </tr>`).join("")}</table></div>` : '<p class="muted small">None yet.</p>'}
       <form class="addtok" data-shared="${shared ? 1 : 0}" style="margin-top:14px">
         <div class="row">
           <input name="label" type="text" placeholder="Label, e.g. ${shared ? "Company account" : "My sites"}" style="flex:1;min-width:160px" required maxlength="100">
-          <input name="token" type="password" placeholder="Cloudflare API token" style="flex:2;min-width:220px" autocomplete="off" required>
+          <input name="token" type="password" placeholder="Cloudflare API token" style="flex:2;min-width:220px" autocomplete="off" data-1p-ignore data-lpignore="true" required>
           <button class="primary">Add token</button>
         </div>
         <p class="muted small">${TOKEN_HELP}</p>
       </form>
     </div>`;
   }
+
+  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  const expiryNote = (e) => (e ? ` It expires on ${fmtDate(e)}.` : " It has no expiry date.");
+
   async function viewTokens(msg) {
     root.innerHTML = '<div class="wrap"><div id="msg"></div><div id="t" class="muted">Loading…</div></div>';
     const j = await api("tokens");
@@ -411,28 +448,57 @@
     if (msg) $("#msg").innerHTML = banner(msg[0], msg[1]);
     $("#t").outerHTML = tokenSection("personal", j.personal) + (S.me.is_admin ? tokenSection("shared", j.shared) : "");
 
+    const after = async (m) => { await Promise.all([loadZones(), loadAlerts()]); viewTokens(m); };
+
     root.querySelectorAll("form.addtok").forEach((f) => (f.onsubmit = async (e) => {
       e.preventDefault();
       const b = $("button", f); busy(b, true, "Checking token…");
       const r = await api("token_add", { label: f.label.value, token: f.token.value, shared: f.dataset.shared === "1" });
       busy(b, false);
       if (!r.ok) return ($("#msg").innerHTML = banner("err", r.error));
-      await loadZones();
-      viewTokens(["ok", `Token added — it can see ${r.zone_count} zone${r.zone_count > 1 ? "s" : ""}.`]);
+      after(["ok", `Token added. It can see ${plural(r.zone_count, "zone")}.${expiryNote(r.expires_on)}`]);
     }));
+
     root.onclick = async (e) => {
-      const rid = e.target.dataset.refresh, did = e.target.dataset.del;
-      if (rid) {
-        busy(e.target, true, "Refreshing…");
-        const r = await api("token_refresh", { id: +rid });
-        await loadZones();
-        viewTokens(r.ok ? ["ok", `Zones refreshed — ${r.zone_count} zone${r.zone_count > 1 ? "s" : ""}.`] : ["err", r.error]);
-      } else if (did) {
-        if (!confirm(`Delete the token "${e.target.dataset.label}"? Anyone using its zones here will lose access.`)) return;
-        const r = await api("token_delete", { id: +did });
-        await loadZones();
-        viewTokens(r.ok ? ["ok", "Token deleted. Remember to also revoke it in Cloudflare if it's no longer needed."] : ["err", r.error]);
+      const act = e.target.dataset.act; if (!act) return;
+      const t = JSON.parse(e.target.closest("[data-t]").dataset.t);
+      if (act === "replace") return openReplace(t, after);
+      if (act === "refresh") {
+        busy(e.target, true, "Checking…");
+        const r = await api("token_refresh", { id: t.id });
+        return after(r.ok ? ["ok", `“${t.label}” checked: ${plural(r.zone_count, "zone")}.`] : ["err", r.error]);
       }
+      if (act === "delete") {
+        const extra = t.shared ? " Users who were given access to its zones will lose that access." : "";
+        if (!confirm(`Delete the token "${t.label}"?${extra}\n\nTo swap in a new token value and keep everything else, use Replace instead.`)) return;
+        const r = await api("token_delete", { id: t.id });
+        after(r.ok ? ["ok", "Token deleted. Remember to also revoke it in Cloudflare if it's no longer needed."] : ["err", r.error]);
+      }
+    };
+  }
+
+  function openReplace(t, after) {
+    openModal(`
+      <h3>Replace token “${h(t.label)}”</h3>
+      <p class="muted">Paste the new token value (for example after rolling or re-creating it in Cloudflare).
+        The label${t.shared ? ", the users' zone access" : ""} and history stay as they are.</p>
+      <div id="rmsg"></div>
+      <form id="rf">
+        <input name="token" type="password" placeholder="New Cloudflare API token" autocomplete="off" data-1p-ignore data-lpignore="true" required>
+        <p class="muted small">${TOKEN_HELP}</p>
+        <div class="actions"><button class="primary" id="rb">Replace token</button><button type="button" id="rc">Cancel</button></div>
+      </form>`);
+    $("#rf").token.focus();
+    $("#rc").onclick = closeModal;
+    $("#rf").onsubmit = async (e) => {
+      e.preventDefault();
+      busy($("#rb"), true, "Checking token…");
+      const r = await api("token_replace", { id: t.id, token: e.target.token.value });
+      busy($("#rb"), false);
+      if (!r.ok) return ($("#rmsg").innerHTML = banner("err", r.error));
+      closeModal();
+      const lost = r.missing_zones ? ` Note: ${plural(r.missing_zones, "zone")} the old token could see ${r.missing_zones === 1 ? "is" : "are"} not covered by the new one.` : "";
+      after([r.missing_zones ? "err" : "ok", `“${t.label}” replaced. It can see ${plural(r.zone_count, "zone")}.${expiryNote(r.expires_on)}${lost}`]);
     };
   }
 

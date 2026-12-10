@@ -43,6 +43,7 @@ if (!$locked && $_SERVER['REQUEST_METHOD'] === 'POST') {
         try {
             $pdo = make_pdo($db);
             foreach (schema_sql($db['driver']) as $sql) $pdo->exec($sql);
+            migrate($pdo);
             $exists = (int)$pdo->query('SELECT COUNT(*) FROM cfp_users')->fetchColumn();
             if ($exists === 0) {
                 $st = $pdo->prepare('INSERT INTO cfp_users (username, password_hash, is_admin, active, must_change_pw, created_at) VALUES (?, ?, 1, 1, 0, ?)');

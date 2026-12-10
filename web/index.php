@@ -30,6 +30,7 @@ $v = (string)@filemtime(__DIR__ . '/assets/app.js');
   <span id="who" class="muted small"></span>
   <button id="logout" class="link small hidden">Sign out</button>
 </header>
+<div id="alerts"></div>
 <div id="root"><p class="muted" style="padding:24px">Loading…</p></div>
 <div id="modal" class="modal hidden"><div class="modal-box" id="modalBox"></div></div>
 <script src="assets/app.js?v=<?= $v ?>"></script>

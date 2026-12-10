@@ -1,6 +1,6 @@
 :root {
   --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #667085; --line: #e4e7ec;
-  --accent: #f38020; --accent-d: #d96c10; --ok: #12805c; --err: #c0362c;
+  --accent: #f38020; --accent-d: #d96c10; --ok: #12805c; --err: #c0362c; --warn: #b54708;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #14161b; --card: #1d2027; --text: #e8eaef; --muted: #98a2b3; --line: #2e323b; }
@@ -65,6 +65,16 @@ code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; backgrou
 .banner { padding: 10px 12px; border-radius: 7px; margin-bottom: 12px; font-size: 13px; }
 .banner.err { background: color-mix(in srgb, var(--err) 12%, transparent); color: var(--err); }
 .banner.ok { background: color-mix(in srgb, var(--ok) 12%, transparent); color: var(--ok); }
+.banner.warn { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); }
+#alerts { max-width: 1200px; margin: 0 auto; padding: 16px 24px 0; }
+#alerts:empty { display: none; }
+#alerts .banner { display: flex; gap: 12px; align-items: center; margin-bottom: 8px; }
+#alerts .banner span { flex: 1; }
+.chip { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.chip.ok { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
+.chip.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.chip.err { background: color-mix(in srgb, var(--err) 14%, transparent); color: var(--err); }
+.chip.muted { background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
 
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--line); }

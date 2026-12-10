@@ -15,6 +15,7 @@ A small web app for purging Cloudflare cache without logging into the Cloudflare
   - **Shared tokens**: added by admins. Admins can purge every zone. Other users can purge only the zones an admin grants them (**Users → Access**), either per zone or "all zones of this token".
   - **Personal tokens**: any user can add their own token, and only that user can use it.
 - Tokens are encrypted in the database with AES-256-GCM. The key is in `app/config.php`, and the app never shows a token again after it is saved.
+- **Token expiry**: the Tokens page shows each token's status and expiry date, read from Cloudflare. A banner warns admins (and owners of personal tokens) 14 days before a token expires, and again once it has expired or Cloudflare stops accepting it. **Replace** swaps in a new token value and keeps the label, zones and users' access. When a purge fails because of a dead token, the error says so and tells the user who can fix it.
 - **History**: every purge is logged. Each user sees their own history, and admins see all activity.
 - **Security**: passwords are hashed with bcrypt, failed sign-ins are rate-limited (5 per user or 20 per IP in 15 minutes), cross-site requests are blocked with a CSRF header, session cookies are `HttpOnly` + `SameSite=Strict`, and `app/` is blocked from the web by `.htaccess`.
 
@@ -38,12 +39,26 @@ A small web app for purging Cloudflare cache without logging into the Cloudflare
 
 ### Creating a Cloudflare API token
 
-In the Cloudflare dashboard, go to **My Profile → API Tokens → Create Token → Create Custom Token**:
+In the Cloudflare dashboard, go to **User settings → API tokens → Create token → Start with a Zone policy**:
 
-- Permissions: **Zone · Cache Purge · Purge** and **Zone · Zone · Read**
-- Zone Resources: all zones, or only the zones this token should cover
+- Permissions: tick **Zone → Read** (under *DNS & Zones*) and **Cache Purge** (under *Cache & Performance*). Nothing else.
+- Resources: **All zones**, or the account or zones this token should cover. If the token "is not applied to any zones", this is the setting to fix. If your login belongs to several Cloudflare accounts, pick the account that holds your domains.
+- Expiration: choose a date (for example 1 year). The app warns you 14 days before it.
 
-If you add zones in Cloudflare later, click **Refresh zones** on the token in the app.
+If you add zones in Cloudflare later, click **Refresh** on the token in the app.
+
+### Replacing a token (expired, rolled or leaked)
+
+1. In Cloudflare, roll the token, or create a new one with the same settings.
+2. In the app, go to **Tokens** and click **Replace** on that token, then paste the new value.
+
+The label, zone list and every user's access stay as they are. Don't use Delete followed by Add: deleting a shared token removes the zone access you granted users.
+
+## Updating an existing install
+
+1. Upload the new files over the old ones (everything in `web/` except `install.php`). Your `app/config.php` is not part of the download, so it is left as it is. Don't delete it.
+2. The app upgrades the database by itself on the next request. You don't need to run the installer again.
+3. Open **Tokens** and click **Refresh** on each token once, so the app reads each token's expiry date from Cloudflare.
 
 ## Notes on hosts
 
